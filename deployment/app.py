@@ -330,10 +330,11 @@ def load_pipeline(model_mode):
             )
 
         model = build_model(model_name, len(classes))
+        # I load only the project-owned checkpoints committed in this repository.
         state = torch.load(
             checkpoint_path,
             map_location="cpu",
-            weights_only=True,
+            weights_only=False,
         )
         model.load_state_dict(state, strict=True)
         model.to(DEVICE)
