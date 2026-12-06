@@ -1,4 +1,4 @@
-## Industrial Surface Defect Segmentation
+# Industrial Surface Defect Segmentation
 
 A Gradio application that detects and highlights four types of industrial surface defects.
 
