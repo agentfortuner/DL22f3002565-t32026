@@ -1,26 +1,52 @@
 import json
 from pathlib import Path
 
-import gradio as gr
+import cv2
 import numpy as np
+import streamlit as st
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
-import cv2
+
+
+# ------------------------------------------------------------
+# App configuration and artifact paths
+# ------------------------------------------------------------
+
+st.set_page_config(
+    page_title="Industrial Surface Defect Segmentation",
+    page_icon="🔬",
+    layout="wide",
+)
 
 ROOT = Path(__file__).parent
-ARTIFACT_DIR = ROOT / "artifacts"
+
+# Works with the current GitHub layout (deployment/artifacts)
+# and with a future Hugging Face layout (artifacts at repository root).
+if (ROOT / "deployment" / "artifacts" / "config.json").exists():
+    ARTIFACT_DIR = ROOT / "deployment" / "artifacts"
+else:
+    ARTIFACT_DIR = ROOT / "artifacts"
+
 CONFIG_PATH = ARTIFACT_DIR / "config.json"
 
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-# The notebook's native input/output grid.
 IMAGE_HEIGHT = 128
 IMAGE_WIDTH = 800
 
-# These are the four notebook model classes. Keep their layer names aligned
-# with the training notebook because state_dict keys must match exactly.
+PALETTE = [
+    (255, 60, 60),
+    (40, 210, 100),
+    (50, 130, 255),
+    (255, 190, 40),
+]
+
+
+# ------------------------------------------------------------
+# Model definitions — retained from the previous Gradio app
+# ------------------------------------------------------------
+
 class DoubleConv(nn.Module):
     def __init__(self, in_channels, out_channels):
         super().__init__()
@@ -40,19 +66,31 @@ class DoubleConv(nn.Module):
 class UNet(nn.Module):
     def __init__(self, input_channels=1, output_channels=4, base_channels=32):
         super().__init__()
-        channels = [base_channels, base_channels * 2, base_channels * 4,
-                    base_channels * 8, base_channels * 16]
+        channels = [
+            base_channels,
+            base_channels * 2,
+            base_channels * 4,
+            base_channels * 8,
+            base_channels * 16,
+        ]
         self.encoders = nn.ModuleList()
         current = input_channels
         for width in channels:
             self.encoders.append(DoubleConv(current, width))
             current = width
+
         self.pool = nn.MaxPool2d(2)
         self.upconvs = nn.ModuleList()
         self.decoders = nn.ModuleList()
+
         for i in range(len(channels) - 1, 0, -1):
-            self.upconvs.append(nn.ConvTranspose2d(channels[i], channels[i - 1], 2, stride=2))
-            self.decoders.append(DoubleConv(channels[i - 1] * 2, channels[i - 1]))
+            self.upconvs.append(
+                nn.ConvTranspose2d(channels[i], channels[i - 1], 2, stride=2)
+            )
+            self.decoders.append(
+                DoubleConv(channels[i - 1] * 2, channels[i - 1])
+            )
+
         self.output = nn.Conv2d(channels[0], output_channels, kernel_size=1)
 
     def forward(self, x):
@@ -61,12 +99,22 @@ class UNet(nn.Module):
             x = encoder(x)
             skips.append(x)
             x = self.pool(x)
+
         x = self.encoders[-1](x)
-        for upconv, decoder, skip in zip(self.upconvs, self.decoders, reversed(skips)):
+
+        for upconv, decoder, skip in zip(
+            self.upconvs, self.decoders, reversed(skips)
+        ):
             x = upconv(x)
             if x.shape[-2:] != skip.shape[-2:]:
-                x = F.interpolate(x, size=skip.shape[-2:], mode="bilinear", align_corners=False)
+                x = F.interpolate(
+                    x,
+                    size=skip.shape[-2:],
+                    mode="bilinear",
+                    align_corners=False,
+                )
             x = decoder(torch.cat([x, skip], dim=1))
+
         return self.output(x)
 
 
@@ -76,9 +124,8 @@ class ResNet34UNet(nn.Module):
         import torchvision.models as models
 
         self.input_size = input_size
-        # The full trained state_dict is loaded below, so pretrained weights
-        # are not downloaded again during application startup.
         encoder = models.resnet34(weights=None)
+
         self.conv1 = encoder.conv1
         self.bn1 = encoder.bn1
         self.relu = encoder.relu
@@ -88,8 +135,14 @@ class ResNet34UNet(nn.Module):
         self.layer3 = encoder.layer3
         self.layer4 = encoder.layer4
 
-        self.register_buffer("image_mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
-        self.register_buffer("image_std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+        self.register_buffer(
+            "image_mean",
+            torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1),
+        )
+        self.register_buffer(
+            "image_std",
+            torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1),
+        )
 
         self.up3 = nn.ConvTranspose2d(512, 256, kernel_size=2, stride=2)
         self.decode3 = DoubleConv(256 + 256, 256)
@@ -99,21 +152,31 @@ class ResNet34UNet(nn.Module):
         self.decode1 = DoubleConv(64 + 64, 64)
         self.up0 = nn.ConvTranspose2d(64, 64, kernel_size=2, stride=2)
         self.decode0 = DoubleConv(64 + 64, 64)
+
         self.final_conv = nn.Sequential(
             DoubleConv(64, 32),
-            nn.Conv2d(32, output_channels, kernel_size=1)
+            nn.Conv2d(32, output_channels, kernel_size=1),
         )
         self.cls_head = nn.Sequential(
-            nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Dropout(0.2),
-            nn.Linear(512, output_channels)
+            nn.AdaptiveAvgPool2d(1),
+            nn.Flatten(),
+            nn.Dropout(0.2),
+            nn.Linear(512, output_channels),
         )
 
     def forward_with_cls(self, images):
         original_size = images.shape[-2:]
         images = images.repeat(1, 3, 1, 1)
         images = (images - self.image_mean) / self.image_std
+
         if self.input_size is not None:
-            images = F.interpolate(images, size=self.input_size, mode="bilinear", align_corners=False)
+            images = F.interpolate(
+                images,
+                size=self.input_size,
+                mode="bilinear",
+                align_corners=False,
+            )
+
         images = images.contiguous(memory_format=torch.channels_last)
 
         stem = self.relu(self.bn1(self.conv1(images)))
@@ -123,21 +186,42 @@ class ResNet34UNet(nn.Module):
         enc4 = self.layer4(enc3)
 
         x = self.up3(enc4)
-        x = F.interpolate(x, size=enc3.shape[-2:], mode="bilinear", align_corners=False)
+        x = F.interpolate(
+            x, size=enc3.shape[-2:], mode="bilinear", align_corners=False
+        )
         x = self.decode3(torch.cat([x, enc3], dim=1))
+
         x = self.up2(x)
-        x = F.interpolate(x, size=enc2.shape[-2:], mode="bilinear", align_corners=False)
+        x = F.interpolate(
+            x, size=enc2.shape[-2:], mode="bilinear", align_corners=False
+        )
         x = self.decode2(torch.cat([x, enc2], dim=1))
+
         x = self.up1(x)
-        x = F.interpolate(x, size=enc1.shape[-2:], mode="bilinear", align_corners=False)
+        x = F.interpolate(
+            x, size=enc1.shape[-2:], mode="bilinear", align_corners=False
+        )
         x = self.decode1(torch.cat([x, enc1], dim=1))
+
         x = self.up0(x)
-        x = F.interpolate(x, size=stem.shape[-2:], mode="bilinear", align_corners=False)
+        x = F.interpolate(
+            x, size=stem.shape[-2:], mode="bilinear", align_corners=False
+        )
         x = self.decode0(torch.cat([x, stem], dim=1))
-        x = F.interpolate(x, size=images.shape[-2:], mode="bilinear", align_corners=False)
+
+        x = F.interpolate(
+            x, size=images.shape[-2:], mode="bilinear", align_corners=False
+        )
         seg = self.final_conv(x)
+
         if self.input_size is not None:
-            seg = F.interpolate(seg, size=original_size, mode="bilinear", align_corners=False)
+            seg = F.interpolate(
+                seg,
+                size=original_size,
+                mode="bilinear",
+                align_corners=False,
+            )
+
         return seg, self.cls_head(enc4)
 
     def forward(self, images):
@@ -150,203 +234,369 @@ class MiTB4Seg(nn.Module):
         from transformers import SegformerConfig, SegformerForSemanticSegmentation
 
         self.input_size = input_size
+
         if config_dir:
             cfg = SegformerConfig.from_pretrained(str(config_dir))
-            cfg.num_labels = output_channels
-            self.net = SegformerForSemanticSegmentation(cfg)
         else:
-            # The exported checkpoint includes the fine-tuned segmentation head.
-            # The matching base config is downloaded from the Hugging Face Hub.
             cfg = SegformerConfig.from_pretrained("nvidia/mit-b4")
-            cfg.num_labels = output_channels
-            self.net = SegformerForSemanticSegmentation(cfg)
 
-        self.register_buffer("image_mean", torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1))
-        self.register_buffer("image_std", torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1))
+        cfg.num_labels = output_channels
+        self.net = SegformerForSemanticSegmentation(cfg)
+
+        self.register_buffer(
+            "image_mean",
+            torch.tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1),
+        )
+        self.register_buffer(
+            "image_std",
+            torch.tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1),
+        )
 
     def forward(self, images):
         original_size = images.shape[-2:]
         x = (images.repeat(1, 3, 1, 1) - self.image_mean) / self.image_std
+
         if self.input_size is not None:
-            x = F.interpolate(x, size=self.input_size, mode="bilinear", align_corners=False)
+            x = F.interpolate(
+                x,
+                size=self.input_size,
+                mode="bilinear",
+                align_corners=False,
+            )
+
         logits = self.net(pixel_values=x).logits
-        return F.interpolate(logits, size=original_size, mode="bilinear", align_corners=False)
+        return F.interpolate(
+            logits,
+            size=original_size,
+            mode="bilinear",
+            align_corners=False,
+        )
 
 
 def build_model(model_name, n_classes):
     if model_name == "U-Net":
         return UNet(output_channels=n_classes)
     if model_name == "ResNet34-HR":
-        return ResNet34UNet(output_channels=n_classes, input_size=(192, 1216))
+        return ResNet34UNet(
+            output_channels=n_classes,
+            input_size=(192, 1216),
+        )
     if model_name == "MiT-B4":
-        return MiTB4Seg(output_channels=n_classes, input_size=(192, 1216))
+        return MiTB4Seg(
+            output_channels=n_classes,
+            input_size=(192, 1216),
+        )
     raise ValueError(f"Unsupported model in config: {model_name}")
 
 
+# ------------------------------------------------------------
+# Load the exact ensemble from config.json
+# ------------------------------------------------------------
+
+@st.cache_resource(show_spinner="Loading segmentation models...")
 def load_pipeline():
     if not CONFIG_PATH.exists():
-        raise RuntimeError(
-            "Missing artifacts/config.json. Export the selected model weights from the Kaggle notebook "
-            "and upload the complete artifacts/ folder to this Space."
+        raise FileNotFoundError(
+            f"Missing {CONFIG_PATH}. Ensure the artifacts folder is present."
         )
 
-    config = json.loads(CONFIG_PATH.read_text())
+    config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
     classes = config["classes"]
-    model_entries = config["models"]
     postprocess = config["post_processing"]
 
     loaded_models = []
-    for entry in model_entries:
+
+    for entry in config["models"]:
         model_name = entry["name"]
-        checkpoint = ARTIFACT_DIR / entry["checkpoint"]
-        if not checkpoint.exists():
-            raise RuntimeError(f"Missing model checkpoint: {checkpoint.name}")
+        checkpoint_path = ARTIFACT_DIR / entry["checkpoint"]
+
+        if not checkpoint_path.exists():
+            raise FileNotFoundError(
+                f"Missing checkpoint: {checkpoint_path}"
+            )
 
         model = build_model(model_name, len(classes))
-        state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+        state = torch.load(
+            checkpoint_path,
+            map_location="cpu",
+            weights_only=True,
+        )
         model.load_state_dict(state, strict=True)
-        model.to(DEVICE).eval()
-        loaded_models.append((model, float(entry["weight"]), model_name))
+        model.to(DEVICE)
+        model.eval()
+
+        loaded_models.append(
+            (model, float(entry["weight"]), model_name)
+        )
 
     return config, classes, postprocess, loaded_models
 
 
-CONFIG, CLASSES, POSTPROCESS, MODELS = load_pipeline()
-
+# ------------------------------------------------------------
+# Inference pipeline — same TTA and post-processing as app.py
+# ------------------------------------------------------------
 
 def predict_model_tta(model, image_tensor):
     flips = [(), (3,), (2,), (2, 3)]
     total = 0.0
+
     with torch.inference_mode():
         for dims in flips:
             x = torch.flip(image_tensor, dims) if dims else image_tensor
-            with torch.autocast(device_type=DEVICE.type, enabled=(DEVICE.type == "cuda")):
+
+            with torch.autocast(
+                device_type=DEVICE.type,
+                enabled=(DEVICE.type == "cuda"),
+            ):
                 logits = model(x)
-            probs = torch.sigmoid(logits.float())
-            total = total + (torch.flip(probs, dims) if dims else probs) / len(flips)
+
+            probabilities = torch.sigmoid(logits.float())
+            if dims:
+                probabilities = torch.flip(probabilities, dims)
+
+            total = total + probabilities / len(flips)
+
     return total
 
 
 def preprocess_image(image):
-    if image is None:
-        raise gr.Error("Please upload an image first.")
-    if isinstance(image, Image.Image):
-        pil = image.convert("L")
-    else:
-        pil = Image.fromarray(np.asarray(image)).convert("L")
+    pil_image = image.convert("L")
+    original_size = pil_image.size
+    array = np.asarray(pil_image)
 
-    original_size = pil.size
-    arr = np.asarray(pil)
-    resized = cv2.resize(arr, (IMAGE_WIDTH, IMAGE_HEIGHT), interpolation=cv2.INTER_AREA)
-    tensor = torch.from_numpy(resized.astype(np.float32) / 255.0)[None, None]
+    resized = cv2.resize(
+        array,
+        (IMAGE_WIDTH, IMAGE_HEIGHT),
+        interpolation=cv2.INTER_AREA,
+    )
+
+    tensor = torch.from_numpy(
+        resized.astype(np.float32) / 255.0
+    )[None, None]
+
     return tensor.to(DEVICE), original_size
 
 
-# Notebook post-processing: threshold -> minimum total area -> image-level max-probability gate.
-def apply_post_processing(probabilities):
+def apply_post_processing(probabilities, classes, postprocess):
     outputs = []
-    for k, class_name in enumerate(CLASSES):
-        params = POSTPROCESS[class_name]
-        mask = probabilities[:, k] > float(params["thr"])
-        keep = mask.flatten(1).sum(1) >= int(params["min_area"])
+
+    for index, class_name in enumerate(classes):
+        params = postprocess[class_name]
+        mask = probabilities[:, index] > float(params["thr"])
+
+        keep = (
+            mask.flatten(1).sum(1)
+            >= int(params["min_area"])
+        )
+
         gate = float(params["gate"])
         if gate > 0:
-            keep = keep & (probabilities[:, k].flatten(1).amax(1) >= gate)
+            keep = keep & (
+                probabilities[:, index].flatten(1).amax(1) >= gate
+            )
+
         outputs.append(mask & keep.view(-1, 1, 1))
-    return torch.stack(outputs, dim=1)[0].cpu().numpy().astype(np.uint8)
+
+    return (
+        torch.stack(outputs, dim=1)[0]
+        .cpu()
+        .numpy()
+        .astype(np.uint8)
+    )
 
 
-PALETTE = [
-    (255, 60, 60),
-    (40, 210, 100),
-    (50, 130, 255),
-    (255, 190, 40),
-]
-
-
-def run_inference(image):
+def run_inference(image, config, classes, postprocess, models):
     image_tensor, original_size = preprocess_image(image)
 
-    total_weight = sum(weight for _, weight, _ in MODELS)
+    total_weight = sum(weight for _, weight, _ in models)
     probabilities = None
-    for model, weight, _ in MODELS:
-        model_probs = predict_model_tta(model, image_tensor)
-        probabilities = model_probs * weight if probabilities is None else probabilities + model_probs * weight
+
+    for model, weight, _ in models:
+        model_probabilities = predict_model_tta(model, image_tensor)
+
+        if probabilities is None:
+            probabilities = model_probabilities * weight
+        else:
+            probabilities += model_probabilities * weight
+
     probabilities = probabilities / total_weight
 
-    masks = apply_post_processing(probabilities)
+    masks = apply_post_processing(
+        probabilities,
+        classes,
+        postprocess,
+    )
+
     gray = image_tensor[0, 0].detach().cpu().numpy()
     base = np.stack([gray, gray, gray], axis=-1)
     base = (base * 255).clip(0, 255).astype(np.uint8)
 
     overlay = base.copy()
-    gallery = []
+    mask_images = []
     report = {}
 
-    for index, class_name in enumerate(CLASSES):
+    for index, class_name in enumerate(classes):
         mask = masks[index].astype(bool)
-        color = np.array(PALETTE[index % len(PALETTE)], dtype=np.uint8)
+        color = np.array(
+            PALETTE[index % len(PALETTE)],
+            dtype=np.uint8,
+        )
+
         overlay[mask] = (
-            0.45 * overlay[mask].astype(np.float32) + 0.55 * color.astype(np.float32)
+            0.45 * overlay[mask].astype(np.float32)
+            + 0.55 * color.astype(np.float32)
         ).astype(np.uint8)
 
         area = int(mask.sum())
         report[class_name] = {
             "detected": bool(area > 0),
             "predicted_pixels": area,
-            "threshold": float(POSTPROCESS[class_name]["thr"]),
-            "minimum_area": int(POSTPROCESS[class_name]["min_area"]),
-            "confidence_gate": float(POSTPROCESS[class_name]["gate"]),
+            "threshold": float(postprocess[class_name]["thr"]),
+            "minimum_area": int(postprocess[class_name]["min_area"]),
+            "confidence_gate": float(postprocess[class_name]["gate"]),
         }
 
         mask_rgb = np.zeros((*mask.shape, 3), dtype=np.uint8)
         mask_rgb[mask] = color
-        gallery.append((mask_rgb, f"{class_name} — {'Detected' if area else 'No defect'}"))
+        mask_pil = Image.fromarray(mask_rgb).resize(
+            original_size,
+            Image.Resampling.NEAREST,
+        )
+        mask_images.append((class_name, mask_pil, area))
 
-    overlay_pil = Image.fromarray(overlay).resize(original_size, Image.Resampling.NEAREST)
-    gallery = [
-        (Image.fromarray(item[0]).resize(original_size, Image.Resampling.NEAREST), item[1])
-        for item in gallery
+    overlay_pil = Image.fromarray(overlay).resize(
+        original_size,
+        Image.Resampling.NEAREST,
+    )
+
+    detected = [
+        name for name, result in report.items()
+        if result["detected"]
     ]
 
-    detected = [name for name, info in report.items() if info["detected"]]
     summary = {
-        "selected_pipeline": CONFIG.get("selected_name", "Selected ensemble"),
-        "models": [{"name": name, "weight": weight} for _, weight, name in MODELS],
+        "selected_pipeline": config.get(
+            "selected_name", "Selected ensemble"
+        ),
+        "models": [
+            {"name": name, "weight": weight}
+            for _, weight, name in models
+        ],
         "detected_classes": detected,
         "class_results": report,
         "input_was_resized_to": f"{IMAGE_WIDTH} × {IMAGE_HEIGHT}",
     }
-    return overlay_pil, gallery, summary
+
+    return overlay_pil, mask_images, summary
 
 
-with gr.Blocks(title="Industrial Surface Defect Segmentation", theme=gr.themes.Soft()) as demo:
-    gr.Markdown(
-        """
-        # Industrial Surface Defect Segmentation
-        Upload a grayscale surface image to identify and segment the four defect categories.
-        The application uses the selected Kaggle model pipeline, four-way flip TTA,
-        and the validation-tuned class-specific post-processing configuration.
-        """
-    )
-    with gr.Row():
-        input_image = gr.Image(type="pil", label="Upload surface image")
-        output_overlay = gr.Image(type="pil", label="Predicted defect overlay")
-    run_button = gr.Button("Analyze image", variant="primary")
-    masks_gallery = gr.Gallery(label="Class-wise segmentation masks", columns=4, height="auto")
-    result_json = gr.JSON(label="Detection results")
-    run_button.click(
-        fn=run_inference,
-        inputs=input_image,
-        outputs=[output_overlay, masks_gallery, result_json],
-    )
-    gr.Markdown(
-        """
-        **Important:** Input images are converted to grayscale and resized to 800 × 128
-        to match the notebook's training input dimensions. Predictions are model outputs,
-        not a substitute for qualified industrial quality inspection.
-        """
+# ------------------------------------------------------------
+# Streamlit user interface
+# ------------------------------------------------------------
+
+st.title("🔬 Industrial Surface Defect Segmentation")
+st.write(
+    "Upload a grayscale industrial surface image to identify and "
+    "segment the four defect categories."
+)
+
+st.caption(
+    "Pipeline: ResNet34-HR + MiT-B4 ensemble | "
+    "Four-way flip test-time augmentation"
+)
+
+try:
+    CONFIG, CLASSES, POSTPROCESS, MODELS = load_pipeline()
+except Exception as exc:
+    st.error(f"Could not load the model pipeline: {exc}")
+    st.stop()
+
+with st.expander("Model information", expanded=False):
+    st.write(f"**Selected pipeline:** {CONFIG.get('selected_name', 'Ensemble')}")
+    st.write(f"**Device:** {DEVICE}")
+    st.write(f"**Input dimensions:** {IMAGE_WIDTH} × {IMAGE_HEIGHT}")
+    st.write("**Classes:** " + ", ".join(CLASSES))
+    st.write(
+        "**Ensemble:** "
+        + ", ".join(
+            f"{name} (weight {weight:g})"
+            for _, weight, name in MODELS
+        )
     )
 
-if __name__ == "__main__":
-    demo.launch()
+uploaded_file = st.file_uploader(
+    "Upload a surface image",
+    type=["png", "jpg", "jpeg", "bmp", "tif", "tiff"],
+)
+
+if uploaded_file is not None:
+    try:
+        input_image = Image.open(uploaded_file).convert("RGB")
+
+        left, right = st.columns(2)
+        with left:
+            st.subheader("Input image")
+            st.image(input_image, use_container_width=True)
+
+        with right:
+            st.subheader("Image details")
+            st.write(f"Original dimensions: {input_image.width} × {input_image.height}")
+            st.write(f"Model input dimensions: {IMAGE_WIDTH} × {IMAGE_HEIGHT}")
+
+        if st.button("Analyze image", type="primary", use_container_width=True):
+            with st.spinner("Running defect segmentation..."):
+                overlay, mask_images, summary = run_inference(
+                    input_image,
+                    CONFIG,
+                    CLASSES,
+                    POSTPROCESS,
+                    MODELS,
+                )
+
+            st.success("Analysis completed.")
+
+            st.subheader("Predicted defect overlay")
+            st.image(overlay, use_container_width=True)
+
+            st.subheader("Class-wise segmentation masks")
+            columns = st.columns(4)
+
+            for index, (class_name, mask_image, area) in enumerate(mask_images):
+                with columns[index % 4]:
+                    st.image(mask_image, use_container_width=True)
+                    st.markdown(f"**{class_name}**")
+                    st.write(
+                        "Detected" if area > 0 else "No defect detected"
+                    )
+                    st.caption(f"Predicted pixels: {area:,}")
+
+            st.subheader("Detection summary")
+            if summary["detected_classes"]:
+                st.warning(
+                    "Detected classes: "
+                    + ", ".join(summary["detected_classes"])
+                )
+            else:
+                st.success("No defects detected by the selected pipeline.")
+
+            st.json(summary)
+
+            overlay_bytes = __import__("io").BytesIO()
+            overlay.save(overlay_bytes, format="PNG")
+
+            st.download_button(
+                "Download prediction overlay",
+                data=overlay_bytes.getvalue(),
+                file_name="defect_segmentation_overlay.png",
+                mime="image/png",
+            )
+
+    except Exception as exc:
+        st.error(f"Image processing failed: {exc}")
+
+st.divider()
+st.caption(
+    "Images are converted to grayscale and resized to 800 × 128 "
+    "before inference. Predictions are model outputs and should be "
+    "verified during industrial quality inspection."
+)
