@@ -1,4 +1,5 @@
 import json
+import time
 from pathlib import Path
 
 import cv2
@@ -20,14 +21,15 @@ st.set_page_config(
     layout="wide",
 )
 
-ROOT = Path(__file__).parent
-
-# Works with the current GitHub layout (deployment/artifacts)
-# and with a future Hugging Face layout (artifacts at repository root).
-if (ROOT / "deployment" / "artifacts" / "config.json").exists():
-    ARTIFACT_DIR = ROOT / "deployment" / "artifacts"
-else:
-    ARTIFACT_DIR = ROOT / "artifacts"
+ROOT = Path(__file__).resolve().parent
+ARTIFACT_DIR = next(
+    (
+        folder
+        for folder in (ROOT / "artifacts", ROOT.parent / "artifacts")
+        if (folder / "config.json").exists()
+    ),
+    ROOT / "artifacts",
+)
 
 CONFIG_PATH = ARTIFACT_DIR / "config.json"
 
@@ -293,8 +295,11 @@ def build_model(model_name, n_classes):
 # Load the exact ensemble from config.json
 # ------------------------------------------------------------
 
-@st.cache_resource(show_spinner="Loading segmentation models...")
-def load_pipeline():
+@st.cache_resource(
+    show_spinner="Loading segmentation models...",
+    max_entries=1,
+)
+def load_pipeline(model_mode):
     if not CONFIG_PATH.exists():
         raise FileNotFoundError(
             f"Missing {CONFIG_PATH}. Ensure the artifacts folder is present."
@@ -304,9 +309,18 @@ def load_pipeline():
     classes = config["classes"]
     postprocess = config["post_processing"]
 
+    model_entries = config["models"]
+    if model_mode == "Fast: ResNet34-HR":
+        model_entries = [
+            entry for entry in model_entries
+            if entry["name"] == "ResNet34-HR"
+        ]
+        if not model_entries:
+            raise ValueError("The config does not include the ResNet34-HR model.")
+
     loaded_models = []
 
-    for entry in config["models"]:
+    for entry in model_entries:
         model_name = entry["name"]
         checkpoint_path = ARTIFACT_DIR / entry["checkpoint"]
 
@@ -336,8 +350,8 @@ def load_pipeline():
 # Inference pipeline — same TTA and post-processing as app.py
 # ------------------------------------------------------------
 
-def predict_model_tta(model, image_tensor):
-    flips = [(), (3,), (2,), (2, 3)]
+def predict_model_tta(model, image_tensor, use_tta=False):
+    flips = [(), (3,), (2,), (2, 3)] if use_tta else [()]
     total = 0.0
 
     with torch.inference_mode():
@@ -405,14 +419,14 @@ def apply_post_processing(probabilities, classes, postprocess):
     )
 
 
-def run_inference(image, config, classes, postprocess, models):
+def run_inference(image, config, classes, postprocess, models, use_tta=False):
     image_tensor, original_size = preprocess_image(image)
 
     total_weight = sum(weight for _, weight, _ in models)
     probabilities = None
 
     for model, weight, _ in models:
-        model_probabilities = predict_model_tta(model, image_tensor)
+        model_probabilities = predict_model_tta(model, image_tensor, use_tta)
 
         if probabilities is None:
             probabilities = model_probabilities * weight
@@ -500,19 +514,31 @@ st.write(
     "segment the four defect categories."
 )
 
-st.caption(
-    "Pipeline: ResNet34-HR + MiT-B4 ensemble | "
-    "Four-way flip test-time augmentation"
+st.sidebar.header("Inference settings")
+model_mode = st.sidebar.radio(
+    "Model pipeline",
+    ["Fast: ResNet34-HR", "Full ensemble"],
+    index=0,
+    help="The fast option loads one model. The full ensemble combines both models.",
 )
+tta_mode = st.sidebar.radio(
+    "Test-time augmentation",
+    ["Fast: no flips", "Four-way flips (slower)"],
+    index=0,
+    help="Four-way flips run each selected model four times per image.",
+)
+use_tta = tta_mode == "Four-way flips (slower)"
+
+st.caption(f"Pipeline: {model_mode} | {tta_mode}")
 
 try:
-    CONFIG, CLASSES, POSTPROCESS, MODELS = load_pipeline()
+    CONFIG, CLASSES, POSTPROCESS, MODELS = load_pipeline(model_mode)
 except Exception as exc:
     st.error(f"Could not load the model pipeline: {exc}")
     st.stop()
 
 with st.expander("Model information", expanded=False):
-    st.write(f"**Selected pipeline:** {CONFIG.get('selected_name', 'Ensemble')}")
+    st.write(f"**Selected pipeline:** {model_mode}")
     st.write(f"**Device:** {DEVICE}")
     st.write(f"**Input dimensions:** {IMAGE_WIDTH} × {IMAGE_HEIGHT}")
     st.write("**Classes:** " + ", ".join(CLASSES))
@@ -536,34 +562,46 @@ if uploaded_file is not None:
         left, right = st.columns(2)
         with left:
             st.subheader("Input image")
-            st.image(input_image, use_container_width=True)
+            st.image(input_image, width="stretch")
 
         with right:
             st.subheader("Image details")
             st.write(f"Original dimensions: {input_image.width} × {input_image.height}")
             st.write(f"Model input dimensions: {IMAGE_WIDTH} × {IMAGE_HEIGHT}")
 
-        if st.button("Analyze image", type="primary", use_container_width=True):
+        if st.button("Analyze image", type="primary", width="stretch"):
             with st.spinner("Running defect segmentation..."):
+                if DEVICE.type == "cuda":
+                    torch.cuda.synchronize()
+                    torch.cuda.reset_peak_memory_stats()
+                started = time.perf_counter()
                 overlay, mask_images, summary = run_inference(
                     input_image,
                     CONFIG,
                     CLASSES,
                     POSTPROCESS,
                     MODELS,
+                    use_tta,
                 )
+                if DEVICE.type == "cuda":
+                    torch.cuda.synchronize()
+                elapsed = time.perf_counter() - started
 
             st.success("Analysis completed.")
+            st.metric("Inference time", f"{elapsed:.2f} seconds")
+            if DEVICE.type == "cuda":
+                peak_memory = torch.cuda.max_memory_allocated() / (1024 ** 3)
+                st.metric("Peak GPU memory", f"{peak_memory:.2f} GB")
 
             st.subheader("Predicted defect overlay")
-            st.image(overlay, use_container_width=True)
+            st.image(overlay, width="stretch")
 
             st.subheader("Class-wise segmentation masks")
             columns = st.columns(4)
 
             for index, (class_name, mask_image, area) in enumerate(mask_images):
                 with columns[index % 4]:
-                    st.image(mask_image, use_container_width=True)
+                    st.image(mask_image, width="stretch")
                     st.markdown(f"**{class_name}**")
                     st.write(
                         "Detected" if area > 0 else "No defect detected"

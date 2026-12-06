@@ -1,8 +1,8 @@
-streamlit
-numpy<2
-Pillow>=10.0
-opencv-python-headless>=4.8
-torch>=2.2
-torchvision>=0.17
+streamlit==1.66.0
+numpy==1.26.4
+Pillow==10.4.0
+opencv-python-headless==4.10.0.84
+torch==2.5.1
+torchvision==0.20.1
 transformers==4.44.2
-safetensors>=0.4
+safetensors==0.4.5
