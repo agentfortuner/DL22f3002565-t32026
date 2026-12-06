@@ -1,0 +1,53 @@
+{
+  "selected_name": "Ensemble (ResNet 1 : MiT 2)",
+  "models": [
+    {
+      "name": "ResNet34-HR",
+      "weight": 1.0,
+      "checkpoint": "model_0_ResNet34_HR.pth"
+    },
+    {
+      "name": "MiT-B4",
+      "weight": 2.0,
+      "checkpoint": "model_1_MiT_B4.pth"
+    }
+  ],
+  "classes": [
+    "defect_a",
+    "defect_b",
+    "defect_c",
+    "defect_d"
+  ],
+  "post_processing": {
+    "defect_a": {
+      "thr": 0.4,
+      "min_area": 75,
+      "gate": 0.7,
+      "class_score": 0.6415,
+      "fg_dice": 0.5501
+    },
+    "defect_b": {
+      "thr": 0.25,
+      "min_area": 100,
+      "gate": 0.5,
+      "class_score": 0.6847,
+      "fg_dice": 0.5926
+    },
+    "defect_c": {
+      "thr": 0.65,
+      "min_area": 300,
+      "gate": 0.0,
+      "class_score": 0.7157,
+      "fg_dice": 0.6902
+    },
+    "defect_d": {
+      "thr": 0.6,
+      "min_area": 300,
+      "gate": 0.0,
+      "class_score": 0.8482,
+      "fg_dice": 0.815
+    }
+  },
+  "image_height": 128,
+  "image_width": 800
+}
