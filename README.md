@@ -2,14 +2,14 @@
 
 A Streamlit application that detects and highlights four types of industrial surface defects.
 
-Features
+Instructions:
 
-Upload a surface image.
+1. Upload a surface image.
 
-Detect four defect types.
+2. Detect four defect types.
 
-Display highlighted defect areas.
+3. Display highlighted defect areas.
 
-View individual segmentation masks.
+4. View individual segmentation masks.
 
-Get a summary of detected defects.
+5. Get a summary of detected defects.
