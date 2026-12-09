@@ -573,7 +573,6 @@ if not CONFIG_PATH.exists():
 
 CONFIG = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
 CLASSES = CONFIG["classes"]
-BASE_POSTPROCESS = CONFIG["post_processing"]
 
 st.sidebar.header("Inference settings")
 st.sidebar.caption(f"Compute device: {DEVICE.type.upper()}")
@@ -600,53 +599,6 @@ overlay_opacity = st.sidebar.slider(
     value=0.55,
     step=0.05,
 )
-
-st.sidebar.header("Post-processing overrides")
-st.sidebar.caption("These controls change the displayed prediction and RLE export.")
-if st.sidebar.button("Reset to saved settings", use_container_width=True):
-    for class_name in CLASSES:
-        for setting in ("threshold", "min_area", "gate"):
-            st.session_state.pop(f"{setting}_{class_name}", None)
-    st.rerun()
-
-POSTPROCESS = {}
-for class_name in CLASSES:
-    saved = BASE_POSTPROCESS[class_name]
-    score = float(saved.get("class_score", 0.0))
-    with st.sidebar.expander(f"{class_name} (validation score {score:.4f})"):
-        threshold = st.slider(
-            "Probability threshold",
-            min_value=0.0,
-            max_value=1.0,
-            value=float(saved["thr"]),
-            step=0.01,
-            key=f"threshold_{class_name}",
-            help="Pixels below this probability are removed.",
-        )
-        min_area = st.number_input(
-            "Minimum mask area (pixels)",
-            min_value=0,
-            max_value=IMAGE_HEIGHT * IMAGE_WIDTH,
-            value=int(saved["min_area"]),
-            step=25,
-            key=f"min_area_{class_name}",
-            help="Masks smaller than this area are removed.",
-        )
-        gate = st.slider(
-            "Image confidence gate",
-            min_value=0.0,
-            max_value=1.0,
-            value=float(saved["gate"]),
-            step=0.01,
-            key=f"gate_{class_name}",
-            help="The class is kept only if its maximum probability reaches this value. Zero disables the gate.",
-        )
-        POSTPROCESS[class_name] = {
-            **saved,
-            "thr": float(threshold),
-            "min_area": int(min_area),
-            "gate": float(gate),
-        }
 
 with st.expander("Model information", expanded=False):
     st.write(f"**Selected pipeline:** {model_mode}")
@@ -688,7 +640,7 @@ if uploaded_file is not None:
 
         if st.button("Analyze image", type="primary", width="stretch"):
             with st.spinner("Running defect segmentation..."):
-                CONFIG, CLASSES, _, MODELS = load_pipeline(model_mode)
+                CONFIG, CLASSES, POSTPROCESS, MODELS = load_pipeline(model_mode)
                 if DEVICE.type == "cuda":
                     torch.cuda.synchronize()
                     torch.cuda.reset_peak_memory_stats()
