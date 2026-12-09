@@ -1,3 +1,5 @@
+import csv
+import io
 import json
 import time
 from pathlib import Path
@@ -39,8 +41,8 @@ IMAGE_WIDTH = 800
 
 PALETTE = [
     (255, 60, 60),
-    (40, 210, 100),
     (50, 130, 255),
+    (40, 210, 100),
     (255, 190, 40),
 ]
 
@@ -426,7 +428,24 @@ def apply_post_processing(probabilities, classes, postprocess):
     )
 
 
-def run_inference(image, config, classes, postprocess, models, use_tta=False):
+def rle_encode(mask):
+    """I encode a binary mask in the competition's column-major RLE format."""
+    pixels = np.asarray(mask, dtype=np.uint8).reshape(-1, order="F")
+    padded = np.concatenate(([0], pixels, [0]))
+    changes = np.flatnonzero(padded[1:] != padded[:-1]) + 1
+    changes[1::2] -= changes[::2]
+    return " ".join(str(value) for value in changes)
+
+
+def run_inference(
+    image,
+    config,
+    classes,
+    postprocess,
+    models,
+    use_tta=False,
+    overlay_opacity=0.55,
+):
     image_tensor, original_size = preprocess_image(image)
 
     total_weight = sum(weight for _, weight, _ in models)
@@ -448,13 +467,16 @@ def run_inference(image, config, classes, postprocess, models, use_tta=False):
         postprocess,
     )
 
+    probability_maps = probabilities[0].detach().cpu().numpy()
     gray = image_tensor[0, 0].detach().cpu().numpy()
     base = np.stack([gray, gray, gray], axis=-1)
     base = (base * 255).clip(0, 255).astype(np.uint8)
 
     overlay = base.copy()
     mask_images = []
+    probability_images = []
     report = {}
+    rle_strings = {}
 
     for index, class_name in enumerate(classes):
         mask = masks[index].astype(bool)
@@ -464,17 +486,23 @@ def run_inference(image, config, classes, postprocess, models, use_tta=False):
         )
 
         overlay[mask] = (
-            0.45 * overlay[mask].astype(np.float32)
-            + 0.55 * color.astype(np.float32)
+            (1.0 - overlay_opacity) * overlay[mask].astype(np.float32)
+            + overlay_opacity * color.astype(np.float32)
         ).astype(np.uint8)
 
         area = int(mask.sum())
+        rle = rle_encode(mask)
+        rle_strings[class_name] = rle
+        max_probability = float(probability_maps[index].max())
         report[class_name] = {
             "detected": bool(area > 0),
             "predicted_pixels": area,
+            "coverage_percent": round(100.0 * area / mask.size, 4),
+            "max_probability": round(max_probability, 4),
             "threshold": float(postprocess[class_name]["thr"]),
             "minimum_area": int(postprocess[class_name]["min_area"]),
             "confidence_gate": float(postprocess[class_name]["gate"]),
+            "rle_length": len(rle.split()),
         }
 
         mask_rgb = np.zeros((*mask.shape, 3), dtype=np.uint8)
@@ -484,6 +512,19 @@ def run_inference(image, config, classes, postprocess, models, use_tta=False):
             Image.Resampling.NEAREST,
         )
         mask_images.append((class_name, mask_pil, area))
+
+        probability_map = cv2.resize(
+            probability_maps[index],
+            original_size,
+            interpolation=cv2.INTER_LINEAR,
+        )
+        heatmap = cv2.applyColorMap(
+            (probability_map.clip(0, 1) * 255).astype(np.uint8),
+            cv2.COLORMAP_VIRIDIS,
+        )
+        probability_images.append(
+            (class_name, Image.fromarray(cv2.cvtColor(heatmap, cv2.COLOR_BGR2RGB)))
+        )
 
     overlay_pil = Image.fromarray(overlay).resize(
         original_size,
@@ -506,7 +547,14 @@ def run_inference(image, config, classes, postprocess, models, use_tta=False):
         "input_was_resized_to": f"{IMAGE_WIDTH} × {IMAGE_HEIGHT}",
     }
 
-    return overlay_pil, mask_images, summary
+    return (
+        overlay_pil,
+        mask_images,
+        probability_images,
+        masks,
+        summary,
+        rle_strings,
+    )
 
 
 # ------------------------------------------------------------
@@ -515,47 +563,106 @@ def run_inference(image, config, classes, postprocess, models, use_tta=False):
 
 st.title("🔬 Industrial Surface Defect Segmentation")
 st.write(
-    "Upload a grayscale industrial surface image to identify and "
-    "segment the four defect categories."
+    "Upload an industrial surface image to view defect predictions, "
+    "inspect class-level masks, and download RLE results."
 )
 
+if not CONFIG_PATH.exists():
+    st.error(f"Model configuration was not found: {CONFIG_PATH}")
+    st.stop()
+
+CONFIG = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+CLASSES = CONFIG["classes"]
+BASE_POSTPROCESS = CONFIG["post_processing"]
+
 st.sidebar.header("Inference settings")
-model_mode = st.sidebar.radio(
-    "Model pipeline",
+st.sidebar.caption(f"Compute device: {DEVICE.type.upper()}")
+model_mode = st.sidebar.selectbox(
+    "Model selection",
     ["ResNet34-HR", "MiT-B4", "Full ensemble"],
     index=0,
     help=(
-        "Choose ResNet34-HR or MiT-B4 to run one model, or choose the full "
-        "ensemble to combine both. MiT-B4 and the ensemble may take longer."
+        "Choose one model for a faster run, or the ensemble for combined "
+        "predictions. MiT-B4 and the ensemble may take longer on CPU."
     ),
 )
-tta_mode = st.sidebar.radio(
-    "Test-time augmentation",
-    ["Fast: no flips", "Four-way flips (slower)"],
-    index=0,
-    help="Four-way flips run each selected model four times per image.",
+use_tta = st.sidebar.checkbox(
+    "Enable 4x Flip TTA",
+    value=False,
+    help="Four-way test-time augmentation runs each selected model four times.",
 )
-use_tta = tta_mode == "Four-way flips (slower)"
+overlay_opacity = st.sidebar.slider(
+    "Overlay opacity",
+    min_value=0.10,
+    max_value=0.90,
+    value=0.55,
+    step=0.05,
+)
 
-st.caption(f"Pipeline: {model_mode} | {tta_mode}")
+st.sidebar.header("Post-processing overrides")
+st.sidebar.caption("These controls change the displayed prediction and RLE export.")
+if st.sidebar.button("Reset to saved settings", use_container_width=True):
+    for class_name in CLASSES:
+        for setting in ("threshold", "min_area", "gate"):
+            st.session_state.pop(f"{setting}_{class_name}", None)
+    st.rerun()
 
-try:
-    CONFIG, CLASSES, POSTPROCESS, MODELS = load_pipeline(model_mode)
-except Exception as exc:
-    st.error(f"Could not load the model pipeline: {exc}")
-    st.stop()
+POSTPROCESS = {}
+for class_name in CLASSES:
+    saved = BASE_POSTPROCESS[class_name]
+    score = float(saved.get("class_score", 0.0))
+    with st.sidebar.expander(f"{class_name} (validation score {score:.4f})"):
+        threshold = st.slider(
+            "Probability threshold",
+            min_value=0.0,
+            max_value=1.0,
+            value=float(saved["thr"]),
+            step=0.01,
+            key=f"threshold_{class_name}",
+            help="Pixels below this probability are removed.",
+        )
+        min_area = st.number_input(
+            "Minimum mask area (pixels)",
+            min_value=0,
+            max_value=IMAGE_HEIGHT * IMAGE_WIDTH,
+            value=int(saved["min_area"]),
+            step=25,
+            key=f"min_area_{class_name}",
+            help="Masks smaller than this area are removed.",
+        )
+        gate = st.slider(
+            "Image confidence gate",
+            min_value=0.0,
+            max_value=1.0,
+            value=float(saved["gate"]),
+            step=0.01,
+            key=f"gate_{class_name}",
+            help="The class is kept only if its maximum probability reaches this value. Zero disables the gate.",
+        )
+        POSTPROCESS[class_name] = {
+            **saved,
+            "thr": float(threshold),
+            "min_area": int(min_area),
+            "gate": float(gate),
+        }
 
 with st.expander("Model information", expanded=False):
     st.write(f"**Selected pipeline:** {model_mode}")
     st.write(f"**Device:** {DEVICE}")
     st.write(f"**Input dimensions:** {IMAGE_WIDTH} × {IMAGE_HEIGHT}")
     st.write("**Classes:** " + ", ".join(CLASSES))
-    st.write(
-        "**Loaded model(s):** "
-        + ", ".join(
-            f"{name} (weight {weight:g})"
-            for _, weight, name in MODELS
-        )
+    selected_entries = CONFIG["models"]
+    if model_mode != "Full ensemble":
+        selected_entries = [
+            entry for entry in selected_entries
+            if entry["name"] == model_mode
+        ]
+    st.write("**Model weights:**")
+    st.json(
+        [
+            {"name": entry["name"], "ensemble_weight": entry["weight"]}
+            for entry in selected_entries
+        ]
     )
 
 uploaded_file = st.file_uploader(
@@ -579,17 +686,26 @@ if uploaded_file is not None:
 
         if st.button("Analyze image", type="primary", width="stretch"):
             with st.spinner("Running defect segmentation..."):
+                CONFIG, CLASSES, _, MODELS = load_pipeline(model_mode)
                 if DEVICE.type == "cuda":
                     torch.cuda.synchronize()
                     torch.cuda.reset_peak_memory_stats()
                 started = time.perf_counter()
-                overlay, mask_images, summary = run_inference(
+                (
+                    overlay,
+                    mask_images,
+                    probability_images,
+                    binary_masks,
+                    summary,
+                    rle_strings,
+                ) = run_inference(
                     input_image,
                     CONFIG,
                     CLASSES,
                     POSTPROCESS,
                     MODELS,
                     use_tta,
+                    overlay_opacity,
                 )
                 if DEVICE.type == "cuda":
                     torch.cuda.synchronize()
@@ -601,20 +717,77 @@ if uploaded_file is not None:
                 peak_memory = torch.cuda.max_memory_allocated() / (1024 ** 3)
                 st.metric("Peak GPU memory", f"{peak_memory:.2f} GB")
 
-            st.subheader("Predicted defect overlay")
-            st.image(overlay, width="stretch")
+            st.subheader("Prediction overview")
+            legend = " &nbsp; ".join(
+                f'<span style="color:rgb{PALETTE[index]};">■ {class_name}</span>'
+                for index, class_name in enumerate(CLASSES)
+            )
+            st.markdown(legend, unsafe_allow_html=True)
+            input_column, overlay_column = st.columns(2)
+            with input_column:
+                gray_input = cv2.cvtColor(
+                    np.asarray(input_image.convert("RGB")),
+                    cv2.COLOR_RGB2GRAY,
+                )
+                resized_input = cv2.resize(
+                    gray_input,
+                    (IMAGE_WIDTH, IMAGE_HEIGHT),
+                    interpolation=cv2.INTER_AREA,
+                )
+                st.image(
+                    resized_input,
+                    caption="Preprocessed grayscale input",
+                    width="stretch",
+                    clamp=True,
+                )
+            with overlay_column:
+                st.image(
+                    overlay,
+                    caption="Predicted defect overlay",
+                    width="stretch",
+                )
 
-            st.subheader("Class-wise segmentation masks")
-            columns = st.columns(4)
+            st.subheader("Class-wise prediction details")
+            table_rows = []
+            for class_name in CLASSES:
+                result = summary["class_results"][class_name]
+                table_rows.append(
+                    {
+                        "Defect class": class_name,
+                        "Detected": "Yes" if result["detected"] else "No",
+                        "Area (px)": result["predicted_pixels"],
+                        "Coverage (%)": result["coverage_percent"],
+                        "Max probability": result["max_probability"],
+                        "Threshold": result["threshold"],
+                        "Min area": result["minimum_area"],
+                        "Gate": result["confidence_gate"],
+                        "RLE length (tokens)": result["rle_length"],
+                    }
+                )
+            st.dataframe(table_rows, hide_index=True, use_container_width=True)
 
-            for index, (class_name, mask_image, area) in enumerate(mask_images):
-                with columns[index % 4]:
-                    st.image(mask_image, width="stretch")
-                    st.markdown(f"**{class_name}**")
-                    st.write(
-                        "Detected" if area > 0 else "No defect detected"
-                    )
-                    st.caption(f"Predicted pixels: {area:,}")
+            with st.expander("Per-class masks and probability heatmaps"):
+                for index, class_name in enumerate(CLASSES):
+                    mask_column, probability_column = st.columns(2)
+                    area = int(binary_masks[index].sum())
+                    max_probability = summary["class_results"][class_name][
+                        "max_probability"
+                    ]
+                    with mask_column:
+                        st.image(
+                            mask_images[index][1],
+                            caption=f"{class_name} binary mask ({area:,} px)",
+                            width="stretch",
+                        )
+                    with probability_column:
+                        st.image(
+                            probability_images[index][1],
+                            caption=(
+                                f"{class_name} probability heatmap "
+                                f"(max {max_probability:.3f})"
+                            ),
+                            width="stretch",
+                        )
 
             st.subheader("Detection summary")
             if summary["detected_classes"]:
@@ -625,9 +798,27 @@ if uploaded_file is not None:
             else:
                 st.success("No defects detected by the selected pipeline.")
 
-            st.json(summary)
+            with st.expander("Technical prediction summary"):
+                st.json(summary)
 
-            overlay_bytes = __import__("io").BytesIO()
+            csv_buffer = io.StringIO()
+            writer = csv.writer(csv_buffer)
+            writer.writerow(["ID", "image_id", "defect_type", "mask_rle"])
+            image_id = Path(uploaded_file.name).stem
+            for index, class_name in enumerate(CLASSES, start=1):
+                writer.writerow(
+                    [index, image_id, class_name, rle_strings[class_name]]
+                )
+
+            st.download_button(
+                "Download RLE predictions (CSV)",
+                data=csv_buffer.getvalue(),
+                file_name=f"{image_id}_predictions.csv",
+                mime="text/csv",
+                type="primary",
+            )
+
+            overlay_bytes = io.BytesIO()
             overlay.save(overlay_bytes, format="PNG")
 
             st.download_button(
@@ -642,7 +833,7 @@ if uploaded_file is not None:
 
 st.divider()
 st.caption(
-    "Images are converted to grayscale and resized to 800 × 128 "
-    "before inference. Predictions are model outputs and should be "
-    "verified during industrial quality inspection."
+    "The app converts each image to grayscale and resizes it to 800 × 128. "
+    "The CSV contains one row per defect class for the uploaded image; "
+    "it is not a complete multi-image Kaggle submission."
 )
