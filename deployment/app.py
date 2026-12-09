@@ -586,11 +586,13 @@ model_mode = st.sidebar.selectbox(
         "predictions. MiT-B4 and the ensemble may take longer on CPU."
     ),
 )
-use_tta = st.sidebar.checkbox(
-    "Enable 4x Flip TTA",
-    value=False,
-    help="Four-way test-time augmentation runs each selected model four times.",
+tta_mode = st.sidebar.selectbox(
+    "Test-time augmentation",
+    ["No flip", "4x flip TTA"],
+    index=0,
+    help="4x flip TTA runs each selected model four times per image.",
 )
+use_tta = tta_mode == "4x flip TTA"
 overlay_opacity = st.sidebar.slider(
     "Overlay opacity",
     min_value=0.10,
