@@ -292,7 +292,7 @@ def build_model(model_name, n_classes):
 
 
 # ------------------------------------------------------------
-# Load the exact ensemble from config.json
+# Load either individual model or the configured ensemble.
 # ------------------------------------------------------------
 
 @st.cache_resource(
@@ -310,13 +310,19 @@ def load_pipeline(model_mode):
     postprocess = config["post_processing"]
 
     model_entries = config["models"]
-    if model_mode == "Fast: ResNet34-HR":
+    selected_model = {
+        "ResNet34-HR": "ResNet34-HR",
+        "MiT-B4": "MiT-B4",
+    }.get(model_mode)
+    if selected_model is not None:
         model_entries = [
             entry for entry in model_entries
-            if entry["name"] == "ResNet34-HR"
+            if entry["name"] == selected_model
         ]
         if not model_entries:
-            raise ValueError("The config does not include the ResNet34-HR model.")
+            raise ValueError(
+                f"The config does not include the {selected_model} model."
+            )
 
     loaded_models = []
 
@@ -490,9 +496,7 @@ def run_inference(image, config, classes, postprocess, models, use_tta=False):
     ]
 
     summary = {
-        "selected_pipeline": config.get(
-            "selected_name", "Selected ensemble"
-        ),
+        "selected_pipeline": " + ".join(name for _, _, name in models),
         "models": [
             {"name": name, "weight": weight}
             for _, weight, name in models
@@ -518,9 +522,12 @@ st.write(
 st.sidebar.header("Inference settings")
 model_mode = st.sidebar.radio(
     "Model pipeline",
-    ["Fast: ResNet34-HR", "Full ensemble"],
+    ["ResNet34-HR", "MiT-B4", "Full ensemble"],
     index=0,
-    help="The fast option loads one model. The full ensemble combines both models.",
+    help=(
+        "Choose ResNet34-HR or MiT-B4 to run one model, or choose the full "
+        "ensemble to combine both. MiT-B4 and the ensemble may take longer."
+    ),
 )
 tta_mode = st.sidebar.radio(
     "Test-time augmentation",
@@ -544,7 +551,7 @@ with st.expander("Model information", expanded=False):
     st.write(f"**Input dimensions:** {IMAGE_WIDTH} × {IMAGE_HEIGHT}")
     st.write("**Classes:** " + ", ".join(CLASSES))
     st.write(
-        "**Ensemble:** "
+        "**Loaded model(s):** "
         + ", ".join(
             f"{name} (weight {weight:g})"
             for _, weight, name in MODELS
